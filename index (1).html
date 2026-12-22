@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arm Runner VR</title>
+<style>body{margin:0;overflow:hidden;font-family:sans-serif}</style>
+<script type="importmap">
+{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ---- Feel: change these to tune movement ----
+const HAND_R = 0.06, BODY_R = 0.2, MAX_ARM = 1.2, UNSTICK = 0.6;
+const GRAVITY = 9.81, JUMP_MIN = 0.6, JUMP_BOOST = 1.15, MAX_SPEED = 7;
+const GROUND = 0.7;   // surfaces at least this flat count as ground
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.append(renderer.domElement, VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445533, 2.5));
+
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 200);
+camera.position.set(0, 1.6, 4);
+const rig = new THREE.Group();   // the player
+rig.add(camera);
+scene.add(rig);
+
+// ---- Level: every block is solid and climbable ----
+const boxes = [];
+function block(x, y, z, w, h, d, color) {
+  const mesh = new THREE.Mesh(
+    new THREE.BoxGeometry(w, h, d),
+    new THREE.MeshLambertMaterial({ color }));
+  mesh.position.set(x, y, z);
+  scene.add(mesh);
+  boxes.push(new THREE.Box3().setFromObject(mesh));
+}
+block(0, -0.5, 0, 30, 1, 30, 0x4c8c4a);      // ground
+block(0, 0.25, -3, 2, 0.5, 2, 0xc98d4b);     // step
+block(2.5, 0.6, -5, 2, 1.2, 2, 0xc98d4b);    // higher step
+block(0, 1.5, -8, 4, 3, 1, 0x8a6fb0);        // climbing wall
+block(-4, 1, -4, 1, 2, 6, 0x5a86c5);         // side wall
+
+// ---- Sphere against blocks: moves p out, returns the surface normal ----
+const closest = new THREE.Vector3(), diff = new THREE.Vector3();
+let onGround = false;
+function collide(p, r) {
+  let normal = null;
+  onGround = false;
+  for (const b of boxes) {
+    b.clampPoint(p, closest);
+    diff.subVectors(p, closest);
+    const dist = diff.length();
+    if (dist >= r) continue;
+    if (dist > 1e-6) {
+      diff.divideScalar(dist);
+      if (diff.y > GROUND) {       // ground: push straight up, so nothing creeps off edges
+        const up = p.y - closest.y;
+        p.y = closest.y + Math.sqrt(r * r - (dist * dist - up * up));
+        onGround = true;
+      } else {
+        p.addScaledVector(diff, r - dist);
+      }
+    } else {                       // centre is inside: leave by the nearest face
+      let best = Infinity, axis = 'y', sign = 1;
+      for (const a of ['x', 'y', 'z']) {
+        if (p[a] - b.min[a] < best) { best = p[a] - b.min[a]; axis = a; sign = -1; }
+        if (b.max[a] - p[a] < best) { best = b.max[a] - p[a]; axis = a; sign = 1; }
+      }
+      diff.set(0, 0, 0)[axis] = sign;
+      p[axis] += sign * (best + r);
+      if (axis === 'y' && sign === 1) onGround = true;
+    }
+    normal = diff.clone();
+  }
+  return normal;
+}
+
+// ---- Hands ----
+const hands = [0, 1].map(i => {
+  const grip = renderer.xr.getControllerGrip(i);
+  rig.add(grip);
+  const visual = new THREE.Mesh(
+    new THREE.SphereGeometry(HAND_R, 16, 12),
+    new THREE.MeshLambertMaterial({ color: 0x5b3a29 }));
+  scene.add(visual);
+  return { grip, visual, pos: new THREE.Vector3(), normal: null };
+});
+
+const head = new THREE.Vector3(), target = new THREE.Vector3();
+const step = new THREE.Vector3(), probe = new THREE.Vector3();
+const velocity = new THREE.Vector3(), push = new THREE.Vector3();
+const history = [];
+let ready = false, wasTouching = false;
+
+// Updates one hand. Returns true while it is planted on a surface.
+function updateHand(hand) {
+  hand.grip.getWorldPosition(target);
+  target.sub(head).clampLength(0, MAX_ARM).add(head);
+
+  if (hand.normal) {
+    const away = step.subVectors(target, hand.pos).dot(hand.normal);
+    if (away < 0.01 && target.distanceTo(hand.pos) < UNSTICK) return true;
+    hand.normal = null;
+  }
+
+  // Sweep towards the controller in small steps so the hand can't skip through blocks.
+  const count = Math.max(1, Math.ceil(hand.pos.distanceTo(target) / (HAND_R * 0.5)));
+  step.subVectors(target, hand.pos).divideScalar(count);
+  probe.copy(hand.pos);
+  for (let i = 0; i < count; i++) {
+    probe.add(step);
+    const n = collide(probe, HAND_R);
+    if (n) {
+      hand.pos.copy(probe);
+      hand.normal = n;
+      return true;
+    }
+  }
+  hand.pos.copy(target);
+  return false;
+}
+
+function physics(dt) {
+  camera.getWorldPosition(head);
+
+  push.set(0, 0, 0);
+  let planted = 0;
+  for (const hand of hands) {
+    if (updateHand(hand)) {
+      hand.grip.getWorldPosition(target);
+      target.sub(head).clampLength(0, MAX_ARM).add(head);
+      push.add(hand.pos).sub(target);
+      planted++;
+    }
+  }
+
+  if (planted) {
+    velocity.copy(push).divideScalar(planted * dt).clampLength(0, MAX_SPEED);
+  } else {
+    if (wasTouching && history.length) {   // just let go: launch
+      const avg = new THREE.Vector3();
+      history.forEach(v => avg.add(v));
+      avg.divideScalar(history.length);
+      if (avg.length() > JUMP_MIN) velocity.copy(avg).multiplyScalar(JUMP_BOOST).clampLength(0, MAX_SPEED);
+    }
+    velocity.y -= GRAVITY * dt;
+  }
+  wasTouching = planted > 0;
+
+  // Move the body in small steps and stop it at surfaces.
+  const sub = 5;
+  for (let i = 0; i < sub; i++) {
+    rig.position.addScaledVector(velocity, dt / sub);
+    head.addScaledVector(velocity, dt / sub);
+    const body = probe.copy(head);
+    body.y -= 0.3;
+    const before = body.clone();
+    const n = collide(body, BODY_R);
+    if (n) {
+      body.sub(before);
+      rig.position.add(body);
+      head.add(body);
+      if (onGround && !planted && velocity.y <= 0) {
+        // Body anchor: like a planted hand, it holds you where you landed.
+        const dx = velocity.x * dt / sub, dz = velocity.z * dt / sub;
+        rig.position.x -= dx; rig.position.z -= dz;
+        head.x -= dx; head.z -= dz;
+        velocity.set(0, 0, 0);
+      } else {
+        const into = velocity.dot(n);
+        if (into < 0) velocity.addScaledVector(n, -into);
+      }
+    }
+  }
+
+  history.push(velocity.clone());
+  if (history.length > 8) history.shift();
+
+  if (rig.position.y < -10) { rig.position.set(0, 0, 0); velocity.set(0, 0, 0); ready = false; }
+}
+
+renderer.xr.addEventListener('sessionstart', () => {
+  rig.position.set(0, 0, 0);
+  velocity.set(0, 0, 0);
+  ready = false;
+});
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 1 / 45);
+  rig.updateMatrixWorld(true);
+  if (renderer.xr.isPresenting && camera.position.lengthSq() > 0 && dt > 0) {
+    if (!ready) {
+      camera.getWorldPosition(head);
+      hands.forEach(h => { h.pos.copy(head); h.normal = null; });
+      history.length = 0;
+      wasTouching = false;
+      ready = true;
+    }
+    physics(dt);
+  }
+  hands.forEach(h => h.visual.position.copy(h.pos));
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
